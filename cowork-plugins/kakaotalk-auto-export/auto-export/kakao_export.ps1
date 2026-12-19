@@ -23,6 +23,7 @@ $StatePath = Join-Path $Folder "상태.json"
 $LogPath   = Join-Path $PSScriptRoot "log.txt"
 $MainTitles = @("카카오톡", "KakaoTalk")
 $script:MainHandle = [IntPtr]::Zero
+$script:SearchHandle = [IntPtr]::Zero
 
 function Log($status, $room, $msg) {
     $line = "{0} | {1} | {2} | {3}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $status, $room, $msg
@@ -47,6 +48,10 @@ function WaitFor([scriptblock]$cond, [double]$sec) {
     while ((Get-Date) -lt $end) { if (& $cond) { return $true }; Start-Sleep -Milliseconds 200 }
     return $false
 }
+function FgInfo { "제목='{0}' 종류='{1}' 카카오톡={2} 메인={3}" -f (FgTitle), (FgClass), (FgIsKakao), ((Fg) -eq $script:MainHandle) }
+function Dbg($step) { if ($Test) { Write-Host ("   [{0}] {1}" -f $step, (FgInfo)) } }
+# 검색 화면: 메인 창이거나, 메인 창에서 Ctrl+F 를 누른 직후 뜬 카카오톡 창(통합검색 등)
+function IsSearch { (FgIsKakao) -and ((FgClass) -ne "#32770") -and (((Fg) -eq $script:MainHandle) -or ((Fg) -eq $script:SearchHandle)) }
 function Keys($k) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 350 }
 
 function Show-Main {
@@ -61,22 +66,30 @@ function Show-Main {
 
 function Export-Room($room) {
     if (-not (Show-Main)) { return "카카오톡 메인 창을 열지 못함 (실행/로그인/잠금모드 확인)" }
+    Dbg "메인 창"
     Keys "^2"                                   # 채팅 탭
-    if (-not (IsMain)) { return "메인 창이 앞에 있지 않음" }
+    if (-not (IsMain)) { return "메인 창이 앞에 있지 않음 (" + (FgInfo) + ")" }
+    $script:SearchHandle = [IntPtr]::Zero
     Keys "^f"
-    if (-not (IsMain)) { return "검색을 열지 못함" }
+    Start-Sleep -Milliseconds 800
+    Dbg "Ctrl+F 후"
+    if (-not (FgIsKakao) -or ((FgClass) -eq "#32770")) { return "검색을 열지 못함 (" + (FgInfo) + ")" }
+    $script:SearchHandle = Fg                   # 메인 창 그대로이거나 새로 뜬 검색 창
     Set-Clipboard -Value $room
     Keys "^a"; Keys "^v"
-    Start-Sleep -Milliseconds 1200
-    if (-not (IsMain)) { return "검색 중 다른 창이 앞에 옴" }
+    Start-Sleep -Milliseconds 1500
+    Dbg "방 이름 입력 후"
+    if (-not (IsSearch)) { return "검색 중 다른 창이 앞에 옴 (" + (FgInfo) + ")" }
     Keys "{ENTER}"
     if (-not (WaitFor { IsChat $room } 3)) {
-        if (IsMain) { Keys "{DOWN}"; Keys "{ENTER}"; [void](WaitFor { IsChat $room } 3) }
+        Dbg "Enter 후"
+        if (IsSearch) { Keys "{DOWN}"; Keys "{ENTER}"; [void](WaitFor { IsChat $room } 3) }
     }
+    Dbg "방 열기 후"
     if (-not (IsChat $room)) {
-        $got = FgTitle
-        if ((FgIsKakao) -and -not (IsMain)) { Keys "{ESC}" }   # 잘못 열린 창은 닫는다
-        return "방을 찾지 못함 (열린 창: '$got')"
+        $got = FgInfo
+        if ((FgIsKakao) -and -not (IsSearch)) { Keys "{ESC}" }   # 잘못 열린 창은 닫는다
+        return "방을 찾지 못함 ($got)"
     }
 
     $safe = ($room -replace '[\\/:*?"<>|]', '_')
@@ -84,15 +97,18 @@ function Export-Room($room) {
     $path = Join-Path $ExportDir $name
     Keys "^s"
     if (-not (WaitFor { IsDialog } 6)) {
+        $got = FgInfo
         if (IsChat $room) { Keys "{ESC}" }
-        return "내보내기(저장) 창이 열리지 않음"
+        return "내보내기(저장) 창이 열리지 않음 ($got)"
     }
     Set-Clipboard -Value $path
+    Dbg "저장 창"
     Keys "^a"; Keys "^v"
-    if (-not (IsDialog)) { return "저장 창이 사라짐" }
+    if (-not (IsDialog)) { return "저장 창이 사라짐 (" + (FgInfo) + ")" }
     Keys "{ENTER}"
     $ok = WaitFor { (Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path).Length -gt 0) } 90
     Start-Sleep -Milliseconds 800
+    Dbg "저장 후"
     for ($i = 0; $i -lt 3; $i++) {              # "저장되었습니다" 같은 알림 창만 닫는다
         if (IsPopup) { Keys "{ENTER}"; Start-Sleep -Milliseconds 500 } else { break }
     }
