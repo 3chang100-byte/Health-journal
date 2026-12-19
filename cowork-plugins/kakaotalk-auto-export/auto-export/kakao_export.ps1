@@ -102,9 +102,6 @@ function Click-Tab($y) {
     Start-Sleep -Milliseconds 300
 }
 
-# 검색 칸에 남은 글자를 지운다 (Esc). 메인 창이 닫히면 다음 Show-Main 이 다시 연다.
-function Reset-Search { if (Show-Main) { Keys "{ESC}" } }
-
 # 잘못 열린 창을 기록하고 닫는다
 function Close-Wrong {
     if ((FgIsKakao) -and ((Fg) -ne $script:MainHandle) -and ((FgClass) -ne "#32770")) {
@@ -123,7 +120,11 @@ function Try-Search($room, $tag) {
     if (-not (FgIsKakao) -or ((FgClass) -eq "#32770")) { return $false }
     $script:SearchHandle = Fg
     Set-Clipboard -Value $room
-    Keys "^v"                                   # Ctrl+A 는 쓰지 않는다 (메인 창에서 다른 창을 띄움)
+    # 검색 칸에 남은 이전 방 이름을 지운다. Ctrl+A 는 다른 창을 띄우고 Esc 는 메인 창을 숨길 수 있어
+    # 커서를 끝으로 보낸 뒤 백스페이스로 지운다.
+    Keys "{END}"; Keys "{BS 80}"
+    if (-not (IsSearch)) { return $false }
+    Keys "^v"
     Start-Sleep -Milliseconds 900
     Dbg "$tag 검색"; Shot "$tag-search"
     if (-not (IsSearch)) {
@@ -133,13 +134,8 @@ function Try-Search($room, $tag) {
     }
     Keys "{ENTER}"
     if (WaitFor { IsChat $room } 3) { return $true }
-    # 맨 위 결과가 다른 방이면 닫고, 아래 결과를 두 개까지 더 열어 본다
-    for ($k = 0; $k -lt 2; $k++) {
-        Close-Wrong
-        if (-not (IsSearch)) { break }
-        Keys "{DOWN}"; Keys "{ENTER}"
-        if (WaitFor { IsChat $room } 3) { return $true }
-    }
+    # 아무 창도 열리지 않았을 때만 첫 결과를 골라 다시 연다 (다른 방을 차례로 열어 보지는 않는다)
+    if (IsSearch) { Keys "{DOWN}"; Keys "{ENTER}"; if (WaitFor { IsChat $room } 3) { return $true } }
     Dbg "$tag 실패"
     Close-Wrong
     return $false
@@ -186,7 +182,6 @@ function Export-Room($room) {
     $n = 0; $last = "방을 찾지 못함"
     foreach ($m in $methods) {
         $n++
-        if ($n -gt 1) { Reset-Search }          # 첫 시도는 앞 방을 끝낼 때 이미 비워 둠
         if (-not (Show-Main)) { return "NOMAIN" }
         if ($m -eq "채팅 아이콘") { Click-Tab 118 }
         elseif ($m -eq "친구 아이콘") { Click-Tab 60 }
@@ -198,13 +193,11 @@ function Export-Room($room) {
         if ($null -eq $r) {
             if ($Test) { Write-Host "   -> 성공 (방법: $m)" }
             if ($n -gt 1) { Log "참고" $room "찾은 방법: $m" }
-            Reset-Search
             return $null
         }
-        if ($r -ne "RETRY") { Reset-Search; return $r }
+        if ($r -ne "RETRY") { return $r }
         $last = "방은 열렸으나 내보내기(저장) 창이 열리지 않음"
     }
-    Reset-Search
     $w = ""; if ($script:Wrong.Count -gt 0) { $w = ", 대신 열린 창: " + (($script:Wrong | Select-Object -Unique) -join " / ") }
     return "$last (모든 방법 실패$w)"
 }
@@ -223,7 +216,6 @@ New-Item -ItemType Directory -Force -Path $ExportDir | Out-Null
 $clip = $null; try { $clip = Get-Clipboard -Raw } catch {}
 $okCount = 0; $failCount = 0; $streak = 0
 Log "시작" "-" ("대상 {0}개" -f $rooms.Count)
-Reset-Search                                    # 이전 실행에서 검색 칸에 남은 글자를 지운다
 foreach ($room in $rooms) {
     $err = $null
     try { $err = Export-Room $room } catch { $err = "오류: " + $_.Exception.Message }
