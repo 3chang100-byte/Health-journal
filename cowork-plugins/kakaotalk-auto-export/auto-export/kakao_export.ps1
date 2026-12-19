@@ -118,7 +118,7 @@ function Try-Search($room, $tag) {
 # 채팅 탭으로 가는 방법이 버전마다 달라, 되는 방법을 찾을 때까지 차례로 시도한다.
 # 성공 여부는 "열린 창의 제목이 방 이름과 같은가"로만 판단한다.
 function Open-Room($room) {
-    $methods = @("그대로", "Ctrl+2", "Ctrl+Tab", "채팅 아이콘 클릭", "Ctrl+Tab")
+    $methods = @("그대로", "채팅 아이콘 클릭", "Ctrl+2", "Ctrl+Tab", "Ctrl+Tab")
     $n = 0
     foreach ($m in $methods) {
         $n++
