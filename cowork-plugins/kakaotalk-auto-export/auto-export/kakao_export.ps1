@@ -14,6 +14,8 @@ using System; using System.Text; using System.Runtime.InteropServices;
 [StructLayout(LayoutKind.Sequential)] public struct KRect { public int Left, Top, Right, Bottom; }
 public static class KWin {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out KRect r);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
@@ -81,37 +83,63 @@ function Show-Main {
     return $true
 }
 
-function Export-Room($room) {
-    if (-not (Show-Main)) { return "카카오톡 메인 창을 열지 못함 (실행/로그인/잠금모드 확인)" }
-    Dbg "메인 창"
-    Keys "^2"                                   # 채팅 탭
-    if (-not (IsMain)) { return "메인 창이 앞에 있지 않음 (" + (FgInfo) + ")" }
+# 메인 창 왼쪽 세로 메뉴의 두 번째 아이콘(채팅)을 누른다
+function Click-ChatTab {
+    $r = New-Object KRect; [void][KWin]::GetWindowRect($script:MainHandle, [ref]$r)
+    [void][KWin]::SetCursorPos($r.Left + 33, $r.Top + 118)
+    [KWin]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [KWin]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 600
+}
+
+# 지금 보이는 탭에서 방 이름을 검색해 연다. 열리면 $true
+function Try-Search($room, $tag) {
     $script:SearchHandle = [IntPtr]::Zero
     Keys "^f"
     Start-Sleep -Milliseconds 800
-    Dbg "Ctrl+F 후"
-    if (-not (FgIsKakao) -or ((FgClass) -eq "#32770")) { return "검색을 열지 못함 (" + (FgInfo) + ")" }
-    $script:SearchHandle = Fg                   # 메인 창 그대로이거나 새로 뜬 검색 창
+    if (-not (FgIsKakao) -or ((FgClass) -eq "#32770")) { return $false }
+    $script:SearchHandle = Fg
     Set-Clipboard -Value $room
     Keys "^v"                                   # Ctrl+A 는 쓰지 않는다 (메인 창에서 다른 창을 띄움)
     Start-Sleep -Milliseconds 1500
-    Dbg "방 이름 입력 후"; Shot "1-search"
+    Dbg "$tag 검색"; Shot "$tag-search"
     if (-not (IsSearch)) {
         # 제목 없는 카카오톡 창이 새로 떴다면 검색 결과 창으로 본다 (대화방 창은 항상 제목이 있음)
         if ((FgIsKakao) -and ((FgClass) -ne "#32770") -and ((FgTitle) -eq "")) { $script:SearchHandle = Fg }
-        else { return "검색 중 다른 창이 앞에 옴 (" + (FgInfo) + ")" }
+        else { return $false }
     }
     Keys "{ENTER}"
-    if (-not (WaitFor { IsChat $room } 3)) {
-        Dbg "Enter 후"; Shot "2-enter"
-        if (IsSearch) { Keys "{DOWN}"; Keys "{ENTER}"; [void](WaitFor { IsChat $room } 3) }
+    if (WaitFor { IsChat $room } 3) { return $true }
+    if (IsSearch) { Keys "{DOWN}"; Keys "{ENTER}"; if (WaitFor { IsChat $room } 3) { return $true } }
+    Dbg "$tag 실패"
+    if ((FgIsKakao) -and ((Fg) -ne $script:MainHandle)) { Keys "{ESC}" }   # 잘못 열린 창은 닫는다
+    return $false
+}
+
+# 채팅 탭으로 가는 방법이 버전마다 달라, 되는 방법을 찾을 때까지 차례로 시도한다.
+# 성공 여부는 "열린 창의 제목이 방 이름과 같은가"로만 판단한다.
+function Open-Room($room) {
+    $methods = @("그대로", "Ctrl+2", "Ctrl+Tab", "채팅 아이콘 클릭", "Ctrl+Tab")
+    $n = 0
+    foreach ($m in $methods) {
+        $n++
+        if (-not (Show-Main)) { return "카카오톡 메인 창을 열지 못함 (실행/로그인/잠금모드 확인)" }
+        if ($m -eq "Ctrl+2") { Keys "^2" }
+        elseif ($m -eq "Ctrl+Tab") { Keys "^{TAB}" }
+        elseif ($m -eq "채팅 아이콘 클릭") { Click-ChatTab }
+        if (-not (IsMain)) { continue }
+        if (Try-Search $room "$n") {
+            if ($Test) { Write-Host "   -> 방 열기 성공 (방법: $m)" }
+            if ($m -ne "그대로") { Log "참고" $room "채팅 탭 전환 방법: $m" }
+            return $null
+        }
+        if (Show-Main) { Keys "{ESC}" }        # 검색어 지우기
     }
-    Dbg "방 열기 후"; Shot "3-open"
-    if (-not (IsChat $room)) {
-        $got = FgInfo
-        if ((FgIsKakao) -and ((Fg) -ne $script:MainHandle)) { Keys "{ESC}" }   # 잘못 열린 창이나 남은 검색 창은 닫는다
-        return "방을 찾지 못함 ($got)"
-    }
+    return "방을 찾지 못함 (모든 방법 실패, 마지막 화면: " + (FgInfo) + ")"
+}
+
+function Export-Room($room) {
+    $err = Open-Room $room
+    if ($err) { return $err }
 
     $safe = ($room -replace '[\\/:*?"<>|]', '_')
     $name = "자동_{0}_{1}.txt" -f $safe, (Get-Date -Format "yyyyMMdd-HHmm")
