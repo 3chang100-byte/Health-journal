@@ -13,6 +13,7 @@
   kakao_parse.py <폴더> --days 7
   kakao_parse.py <폴더> --since 2024-01-01 --until 2024-01-31 --room 영업
   kakao_parse.py <폴더> --keyword 회의 --keyword 미팅 --context 3
+  kakao_parse.py <폴더> --days 7 --media                # 사진·동영상·파일이 올라온 시점
   kakao_parse.py <폴더> --archive <보관함.jsonl>      # 중복 없이 누적 저장
 """
 import argparse
@@ -37,6 +38,7 @@ RE_MOBILE = re.compile(
     r"(?:,\s*(.*))?$"
 )
 RE_TIME = re.compile(r"^(?:(오전|오후|AM|PM)\s*)?(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$", re.I)
+RE_MEDIA = re.compile(r"^(사진(\s*\d+장)?|동영상|Photos?|Videos?|파일\s*:\s*.+)$")
 RE_SAVED = re.compile(r"^(저장한 날짜|Date Saved)\s*:")
 
 
@@ -238,6 +240,8 @@ def apply_filters(msgs, a):
         if a.sender and not any(s.lower() in m["sender"].lower() for s in a.sender):
             continue
         out.append(m)
+    if a.media:
+        out = [m for m in out if RE_MEDIA.match(m["text"])]
     if a.keyword:
         kws = [k.lower() for k in a.keyword]
         keep = set()
@@ -299,6 +303,7 @@ def main():
     p.add_argument("--context", type=int, default=2, help="키워드 앞뒤로 함께 보여줄 메시지 수")
     p.add_argument("--room-name", help="파일에서 방 이름을 알 수 없을 때 직접 지정")
     p.add_argument("--format", choices=["text", "jsonl"], default="text")
+    p.add_argument("--media", action="store_true", help="사진·동영상·파일 메시지만 출력 (내용은 없고 보낸 시각과 사람만 나옴)")
     p.add_argument("--stats", action="store_true", help="대화방별 요약만 출력")
     p.add_argument("--archive", help="파싱한 전체 대화를 이 .jsonl 보관함에 중복 없이 누적")
     a = p.parse_args()
