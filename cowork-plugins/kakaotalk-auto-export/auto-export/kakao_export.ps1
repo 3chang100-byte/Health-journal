@@ -1,0 +1,132 @@
+﻿# 카카오톡 업무 대화방 자동 내보내기 (Windows)
+# 상태.json 의 "업무_대화방" 목록에 있는 방만 열어 Ctrl+S 로 대화를 내보낸다.
+# 메시지 입력창에는 아무것도 입력하지 않는다. 창이 예상과 다르면 그 방은 건너뛴다.
+param(
+    [string]$Folder = (Split-Path -Parent $PSScriptRoot),
+    [string]$Only = "",
+    [switch]$Test
+)
+$ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System; using System.Text; using System.Runtime.InteropServices;
+public static class KWin {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+}
+"@
+
+$ExportDir = Join-Path $Folder "내보내기"
+$StatePath = Join-Path $Folder "상태.json"
+$LogPath   = Join-Path $PSScriptRoot "log.txt"
+$MainTitles = @("카카오톡", "KakaoTalk")
+$script:MainHandle = [IntPtr]::Zero
+
+function Log($status, $room, $msg) {
+    $line = "{0} | {1} | {2} | {3}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $status, $room, $msg
+    Add-Content -Path $LogPath -Value $line -Encoding UTF8
+    if ($Test) { Write-Host $line }
+}
+function Fg { [KWin]::GetForegroundWindow() }
+function FgTitle { $b = New-Object System.Text.StringBuilder 512; [void][KWin]::GetWindowText((Fg), $b, 512); $b.ToString() }
+function FgClass { $b = New-Object System.Text.StringBuilder 256; [void][KWin]::GetClassName((Fg), $b, 256); $b.ToString() }
+function FgIsKakao {
+    $h = Fg; if ($h -eq [IntPtr]::Zero) { return $false }
+    $procId = 0; [void][KWin]::GetWindowThreadProcessId($h, [ref]$procId)
+    $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+    return ($p -and $p.ProcessName -eq "KakaoTalk")
+}
+function IsMain   { (FgIsKakao) -and ($MainTitles -contains (FgTitle)) -and ((FgClass) -ne "#32770") -and (($script:MainHandle -eq [IntPtr]::Zero) -or ((Fg) -eq $script:MainHandle)) }
+function IsChat($room) { (FgIsKakao) -and ((FgTitle) -eq $room) }
+function IsDialog { (FgIsKakao) -and ((FgClass) -eq "#32770") }
+function IsPopup  { (FgIsKakao) -and ((Fg) -ne $script:MainHandle) -and (((FgTitle) -eq "") -or ($MainTitles -contains (FgTitle)) -or ((FgClass) -eq "#32770")) }
+function WaitFor([scriptblock]$cond, [double]$sec) {
+    $end = (Get-Date).AddSeconds($sec)
+    while ((Get-Date) -lt $end) { if (& $cond) { return $true }; Start-Sleep -Milliseconds 200 }
+    return $false
+}
+function Keys($k) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 350 }
+
+function Show-Main {
+    $p = Get-Process -Name KakaoTalk -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $p) { return $false }
+    Start-Process -FilePath $p.Path          # 실행 중이면 메인 창을 앞으로 가져온다
+    $script:MainHandle = [IntPtr]::Zero
+    if (-not (WaitFor { IsMain } 6)) { return $false }
+    $script:MainHandle = Fg
+    return $true
+}
+
+function Export-Room($room) {
+    if (-not (Show-Main)) { return "카카오톡 메인 창을 열지 못함 (실행/로그인/잠금모드 확인)" }
+    Keys "^2"                                   # 채팅 탭
+    if (-not (IsMain)) { return "메인 창이 앞에 있지 않음" }
+    Keys "^f"
+    if (-not (IsMain)) { return "검색을 열지 못함" }
+    Set-Clipboard -Value $room
+    Keys "^a"; Keys "^v"
+    Start-Sleep -Milliseconds 1200
+    if (-not (IsMain)) { return "검색 중 다른 창이 앞에 옴" }
+    Keys "{ENTER}"
+    if (-not (WaitFor { IsChat $room } 3)) {
+        if (IsMain) { Keys "{DOWN}"; Keys "{ENTER}"; [void](WaitFor { IsChat $room } 3) }
+    }
+    if (-not (IsChat $room)) {
+        $got = FgTitle
+        if ((FgIsKakao) -and -not (IsMain)) { Keys "{ESC}" }   # 잘못 열린 창은 닫는다
+        return "방을 찾지 못함 (열린 창: '$got')"
+    }
+
+    $safe = ($room -replace '[\\/:*?"<>|]', '_')
+    $name = "자동_{0}_{1}.txt" -f $safe, (Get-Date -Format "yyyyMMdd-HHmm")
+    $path = Join-Path $ExportDir $name
+    Keys "^s"
+    if (-not (WaitFor { IsDialog } 6)) {
+        if (IsChat $room) { Keys "{ESC}" }
+        return "내보내기(저장) 창이 열리지 않음"
+    }
+    Set-Clipboard -Value $path
+    Keys "^a"; Keys "^v"
+    if (-not (IsDialog)) { return "저장 창이 사라짐" }
+    Keys "{ENTER}"
+    $ok = WaitFor { (Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path).Length -gt 0) } 90
+    Start-Sleep -Milliseconds 800
+    for ($i = 0; $i -lt 3; $i++) {              # "저장되었습니다" 같은 알림 창만 닫는다
+        if (IsPopup) { Keys "{ENTER}"; Start-Sleep -Milliseconds 500 } else { break }
+    }
+    [void](WaitFor { IsChat $room } 2)
+    if (IsChat $room) { Keys "{ESC}" }          # 대화방 창 닫기
+    if (-not $ok) { return "파일이 저장되지 않음" }
+
+    Get-ChildItem -LiteralPath $ExportDir -Filter ("자동_{0}_*.txt" -f $safe) |
+        Where-Object { $_.Name -ne $name } | Remove-Item -Force   # 이 도구가 만든 이전 파일만 정리
+    Log "성공" $room $name
+    return $null
+}
+
+# ---- 시작 ----
+if (-not (Test-Path -LiteralPath $StatePath)) { Log "중단" "-" "상태.json 없음: $StatePath"; exit 1 }
+$state = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+$rooms = @($state."업무_대화방")
+if ($Only) { $rooms = @($rooms | Where-Object { $_ -eq $Only }) }
+if ($Test -and -not $Only) { $rooms = @($rooms | Select-Object -First 1) }
+if ($rooms.Count -eq 0) { Log "중단" "-" "업무_대화방 목록이 비어 있음"; exit 1 }
+if ((Fg) -eq [IntPtr]::Zero) { Log "중단" "-" "화면이 잠겨 있거나 꺼져 있음"; exit 1 }
+if (-not (Get-Process -Name KakaoTalk -ErrorAction SilentlyContinue)) { Log "중단" "-" "카카오톡이 실행 중이 아님"; exit 1 }
+New-Item -ItemType Directory -Force -Path $ExportDir | Out-Null
+
+$clip = $null; try { $clip = Get-Clipboard -Raw } catch {}
+$okCount = 0; $failCount = 0; $streak = 0
+Log "시작" "-" ("대상 {0}개" -f $rooms.Count)
+foreach ($room in $rooms) {
+    $err = $null
+    try { $err = Export-Room $room } catch { $err = "오류: " + $_.Exception.Message }
+    if ($err) { Log "실패" $room $err; $failCount++; $streak++ } else { $okCount++; $streak = 0 }
+    if ($streak -ge 2) { Log "중단" "-" "연속 2회 실패로 나머지 방을 건너뜀"; break }
+    Start-Sleep -Milliseconds 700
+}
+try { if ($clip) { Set-Clipboard -Value $clip } else { Set-Clipboard -Value " " } } catch {}
+Log "완료" "-" ("성공 {0}, 실패 {1}" -f $okCount, $failCount)
+if ($Test) { Write-Host ""; Write-Host "끝났습니다. 위 결과를 확인하세요." }
