@@ -76,10 +76,14 @@ function Export-Room($room) {
     if (-not (FgIsKakao) -or ((FgClass) -eq "#32770")) { return "검색을 열지 못함 (" + (FgInfo) + ")" }
     $script:SearchHandle = Fg                   # 메인 창 그대로이거나 새로 뜬 검색 창
     Set-Clipboard -Value $room
-    Keys "^a"; Keys "^v"
+    Keys "^v"                                   # Ctrl+A 는 쓰지 않는다 (메인 창에서 다른 창을 띄움)
     Start-Sleep -Milliseconds 1500
     Dbg "방 이름 입력 후"
-    if (-not (IsSearch)) { return "검색 중 다른 창이 앞에 옴 (" + (FgInfo) + ")" }
+    if (-not (IsSearch)) {
+        # 제목 없는 카카오톡 창이 새로 떴다면 검색 결과 창으로 본다 (대화방 창은 항상 제목이 있음)
+        if ((FgIsKakao) -and ((FgClass) -ne "#32770") -and ((FgTitle) -eq "")) { $script:SearchHandle = Fg }
+        else { return "검색 중 다른 창이 앞에 옴 (" + (FgInfo) + ")" }
+    }
     Keys "{ENTER}"
     if (-not (WaitFor { IsChat $room } 3)) {
         Dbg "Enter 후"
@@ -88,7 +92,7 @@ function Export-Room($room) {
     Dbg "방 열기 후"
     if (-not (IsChat $room)) {
         $got = FgInfo
-        if ((FgIsKakao) -and -not (IsSearch)) { Keys "{ESC}" }   # 잘못 열린 창은 닫는다
+        if ((FgIsKakao) -and ((Fg) -ne $script:MainHandle)) { Keys "{ESC}" }   # 잘못 열린 창이나 남은 검색 창은 닫는다
         return "방을 찾지 못함 ($got)"
     }
 
