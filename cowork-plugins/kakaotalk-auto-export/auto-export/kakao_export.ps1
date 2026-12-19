@@ -29,6 +29,7 @@ $LogPath   = Join-Path $PSScriptRoot "log.txt"
 $MainTitles = @("카카오톡", "KakaoTalk")
 $script:MainHandle = [IntPtr]::Zero
 $script:SearchHandle = [IntPtr]::Zero
+$script:Wrong = @()
 
 function Log($status, $room, $msg) {
     $line = "{0} | {1} | {2} | {3}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $status, $room, $msg
@@ -83,12 +84,25 @@ function Show-Main {
     return $true
 }
 
-# 메인 창 왼쪽 세로 메뉴의 두 번째 아이콘(채팅)을 누른다
-function Click-ChatTab {
+# 메인 창 왼쪽 세로 메뉴의 아이콘을 누른다 (첫 번째 = 친구, 두 번째 = 채팅)
+function Click-Tab($y) {
     $r = New-Object KRect; [void][KWin]::GetWindowRect($script:MainHandle, [ref]$r)
-    [void][KWin]::SetCursorPos($r.Left + 33, $r.Top + 118)
+    [void][KWin]::SetCursorPos($r.Left + 33, $r.Top + $y)
     [KWin]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [KWin]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 600
+}
+
+# 검색 칸에 남은 글자를 지운다 (Esc). 메인 창이 닫히면 다음 Show-Main 이 다시 연다.
+function Reset-Search { if (Show-Main) { Keys "{ESC}" } }
+
+# 잘못 열린 창을 기록하고 닫는다
+function Close-Wrong {
+    if ((FgIsKakao) -and ((Fg) -ne $script:MainHandle) -and ((FgClass) -ne "#32770")) {
+        $t = FgTitle
+        if ($t -ne "") { $script:Wrong += $t }
+        Keys "{ESC}"
+        Start-Sleep -Milliseconds 400
+    }
 }
 
 # 지금 보이는 탭에서 방 이름을 검색해 연다. 열리면 $true
@@ -109,53 +123,37 @@ function Try-Search($room, $tag) {
     }
     Keys "{ENTER}"
     if (WaitFor { IsChat $room } 3) { return $true }
-    if (IsSearch) { Keys "{DOWN}"; Keys "{ENTER}"; if (WaitFor { IsChat $room } 3) { return $true } }
+    # 맨 위 결과가 다른 방이면 닫고, 아래 결과를 두 개까지 더 열어 본다
+    for ($k = 0; $k -lt 2; $k++) {
+        Close-Wrong
+        if (-not (IsSearch)) { break }
+        Keys "{DOWN}"; Keys "{ENTER}"
+        if (WaitFor { IsChat $room } 3) { return $true }
+    }
     Dbg "$tag 실패"
-    if ((FgIsKakao) -and ((Fg) -ne $script:MainHandle)) { Keys "{ESC}" }   # 잘못 열린 창은 닫는다
+    Close-Wrong
     return $false
 }
 
-# 채팅 탭으로 가는 방법이 버전마다 달라, 되는 방법을 찾을 때까지 차례로 시도한다.
-# 성공 여부는 "열린 창의 제목이 방 이름과 같은가"로만 판단한다.
-function Open-Room($room) {
-    $methods = @("그대로", "채팅 아이콘 클릭", "Ctrl+2", "Ctrl+Tab", "Ctrl+Tab")
-    $n = 0
-    foreach ($m in $methods) {
-        $n++
-        if (-not (Show-Main)) { return "카카오톡 메인 창을 열지 못함 (실행/로그인/잠금모드 확인)" }
-        if ($m -eq "Ctrl+2") { Keys "^2" }
-        elseif ($m -eq "Ctrl+Tab") { Keys "^{TAB}" }
-        elseif ($m -eq "채팅 아이콘 클릭") { Click-ChatTab }
-        if (-not (IsMain)) { continue }
-        if (Try-Search $room "$n") {
-            if ($Test) { Write-Host "   -> 방 열기 성공 (방법: $m)" }
-            if ($m -ne "그대로") { Log "참고" $room "채팅 탭 전환 방법: $m" }
-            return $null
-        }
-        if (Show-Main) { Keys "{ESC}" }        # 검색어 지우기
-    }
-    return "방을 찾지 못함 (모든 방법 실패, 마지막 화면: " + (FgInfo) + ")"
-}
-
-function Export-Room($room) {
-    $err = Open-Room $room
-    if ($err) { return $err }
-
+# 열린 대화방을 Ctrl+S 로 저장한다. 성공하면 $null, 저장 창이 안 뜨면 "RETRY", 그 밖에는 사유
+function Save-Room($room) {
+    Start-Sleep -Milliseconds 500
+    if (-not (IsChat $room)) { return "RETRY" }
     $safe = ($room -replace '[\\/:*?"<>|]', '_')
     $name = "자동_{0}_{1}.txt" -f $safe, (Get-Date -Format "yyyyMMdd-HHmm")
     $path = Join-Path $ExportDir $name
     Keys "^s"
     if (-not (WaitFor { IsDialog } 6)) {
-        $got = FgInfo
+        Dbg "저장 창 안 뜸"
         if (IsChat $room) { Keys "{ESC}" }
-        return "내보내기(저장) 창이 열리지 않음 ($got)"
+        return "RETRY"
     }
     Set-Clipboard -Value $path
     Dbg "저장 창"
     Keys "^a"; Keys "^v"
     if (-not (IsDialog)) { return "저장 창이 사라짐 (" + (FgInfo) + ")" }
     Keys "{ENTER}"
-    $ok = WaitFor { (Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path).Length -gt 0) } 90
+    $ok = WaitFor { (Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path).Length -gt 0) } 120
     Start-Sleep -Milliseconds 800
     Dbg "저장 후"
     for ($i = 0; $i -lt 3; $i++) {              # "저장되었습니다" 같은 알림 창만 닫는다
@@ -164,11 +162,41 @@ function Export-Room($room) {
     [void](WaitFor { IsChat $room } 2)
     if (IsChat $room) { Keys "{ESC}" }          # 대화방 창 닫기
     if (-not $ok) { return "파일이 저장되지 않음" }
-
     Get-ChildItem -LiteralPath $ExportDir -Filter ("자동_{0}_*.txt" -f $safe) |
         Where-Object { $_.Name -ne $name } | Remove-Item -Force   # 이 도구가 만든 이전 파일만 정리
     Log "성공" $room $name
     return $null
+}
+
+# 방을 찾는 탭이 방마다 다를 수 있어(단체방은 채팅 탭, 1:1 은 친구 탭) 차례로 시도한다.
+# 성공 여부는 "열린 창의 제목이 방 이름과 같고, 저장까지 됐는가"로만 판단한다.
+function Export-Room($room) {
+    $script:Wrong = @()
+    $methods = @("채팅 아이콘", "친구 아이콘", "Ctrl+2", "Ctrl+Tab", "Ctrl+Tab")
+    $n = 0; $last = "방을 찾지 못함"
+    foreach ($m in $methods) {
+        $n++
+        Reset-Search
+        if (-not (Show-Main)) { return "NOMAIN" }
+        if ($m -eq "채팅 아이콘") { Click-Tab 118 }
+        elseif ($m -eq "친구 아이콘") { Click-Tab 60 }
+        elseif ($m -eq "Ctrl+2") { Keys "^2" }
+        elseif ($m -eq "Ctrl+Tab") { Keys "^{TAB}" }
+        if (-not (IsMain)) { Close-Wrong; continue }
+        if (-not (Try-Search $room "$n")) { continue }
+        $r = Save-Room $room
+        if ($null -eq $r) {
+            if ($Test) { Write-Host "   -> 성공 (방법: $m)" }
+            if ($n -gt 1) { Log "참고" $room "찾은 방법: $m" }
+            Reset-Search
+            return $null
+        }
+        if ($r -ne "RETRY") { Reset-Search; return $r }
+        $last = "방은 열렸으나 내보내기(저장) 창이 열리지 않음"
+    }
+    Reset-Search
+    $w = ""; if ($script:Wrong.Count -gt 0) { $w = ", 대신 열린 창: " + (($script:Wrong | Select-Object -Unique) -join " / ") }
+    return "$last (모든 방법 실패$w)"
 }
 
 # ---- 시작 ----
@@ -188,8 +216,9 @@ Log "시작" "-" ("대상 {0}개" -f $rooms.Count)
 foreach ($room in $rooms) {
     $err = $null
     try { $err = Export-Room $room } catch { $err = "오류: " + $_.Exception.Message }
-    if ($err) { Log "실패" $room $err; $failCount++; $streak++ } else { $okCount++; $streak = 0 }
-    if ($streak -ge 2) { Log "중단" "-" "연속 2회 실패로 나머지 방을 건너뜀"; break }
+    if ($err -eq "NOMAIN") { $err = "카카오톡 메인 창을 열지 못함 (실행/로그인/잠금모드 확인)"; $streak++ } else { $streak = 0 }
+    if ($err) { Log "실패" $room $err; $failCount++ } else { $okCount++ }
+    if ($streak -ge 2) { Log "중단" "-" "카카오톡 창을 연속 2회 열지 못해 나머지 방을 건너뜀"; break }
     Start-Sleep -Milliseconds 700
 }
 try { if ($clip) { Set-Clipboard -Value $clip } else { Set-Clipboard -Value " " } } catch {}
