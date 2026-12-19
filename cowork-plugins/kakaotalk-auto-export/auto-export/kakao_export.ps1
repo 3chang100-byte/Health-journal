@@ -8,9 +8,12 @@ param(
 )
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System; using System.Text; using System.Runtime.InteropServices;
+[StructLayout(LayoutKind.Sequential)] public struct KRect { public int Left, Top, Right, Bottom; }
 public static class KWin {
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out KRect r);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
@@ -52,6 +55,20 @@ function FgInfo { "제목='{0}' 종류='{1}' 카카오톡={2} 메인={3}" -f (Fg
 function Dbg($step) { if ($Test) { Write-Host ("   [{0}] {1}" -f $step, (FgInfo)) } }
 # 검색 화면: 메인 창이거나, 메인 창에서 Ctrl+F 를 누른 직후 뜬 카카오톡 창(통합검색 등)
 function IsSearch { (FgIsKakao) -and ((FgClass) -ne "#32770") -and (((Fg) -eq $script:MainHandle) -or ((Fg) -eq $script:SearchHandle)) }
+# 테스트 때만: 앞에 있는 창 하나를 그림 파일로 남긴다 (원인 확인용)
+function Shot($n) {
+    if (-not $Test) { return }
+    try {
+        $r = New-Object KRect; [void][KWin]::GetWindowRect((Fg), [ref]$r)
+        $w = $r.Right - $r.Left; $h = $r.Bottom - $r.Top
+        if ($w -le 0 -or $h -le 0) { return }
+        $bmp = New-Object System.Drawing.Bitmap $w, $h
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
+        $bmp.Save((Join-Path $PSScriptRoot ("debug-{0}.png" -f $n)))
+        $g.Dispose(); $bmp.Dispose()
+    } catch {}
+}
 function Keys($k) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 350 }
 
 function Show-Main {
@@ -78,7 +95,7 @@ function Export-Room($room) {
     Set-Clipboard -Value $room
     Keys "^v"                                   # Ctrl+A 는 쓰지 않는다 (메인 창에서 다른 창을 띄움)
     Start-Sleep -Milliseconds 1500
-    Dbg "방 이름 입력 후"
+    Dbg "방 이름 입력 후"; Shot "1-search"
     if (-not (IsSearch)) {
         # 제목 없는 카카오톡 창이 새로 떴다면 검색 결과 창으로 본다 (대화방 창은 항상 제목이 있음)
         if ((FgIsKakao) -and ((FgClass) -ne "#32770") -and ((FgTitle) -eq "")) { $script:SearchHandle = Fg }
@@ -86,10 +103,10 @@ function Export-Room($room) {
     }
     Keys "{ENTER}"
     if (-not (WaitFor { IsChat $room } 3)) {
-        Dbg "Enter 후"
+        Dbg "Enter 후"; Shot "2-enter"
         if (IsSearch) { Keys "{DOWN}"; Keys "{ENTER}"; [void](WaitFor { IsChat $room } 3) }
     }
-    Dbg "방 열기 후"
+    Dbg "방 열기 후"; Shot "3-open"
     if (-not (IsChat $room)) {
         $got = FgInfo
         if ((FgIsKakao) -and ((Fg) -ne $script:MainHandle)) { Keys "{ESC}" }   # 잘못 열린 창이나 남은 검색 창은 닫는다
