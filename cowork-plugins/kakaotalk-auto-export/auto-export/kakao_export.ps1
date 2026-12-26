@@ -307,6 +307,9 @@ public static class KWin {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
   public delegate bool EnumProc(IntPtr h, IntPtr l);
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
   public static System.Collections.Generic.List<IntPtr> Tops() {
@@ -340,6 +343,8 @@ $script:Wrong = @()
 $script:Why = ""
 $script:Blind = $false
 $script:LastKind = ""
+$script:MainNote = ""
+$script:Diag = ""
 $script:DialogBehind = $false
 $script:ForceBlind = $false
 $script:OcrHits = 0
@@ -523,20 +528,46 @@ function Ocr-Window($h) {
     } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
 }
 
+# 화면에 보이는 카카오톡 창 가운데 메인 창(제목이 "카카오톡"인 가장 큰 창)을 찾는다. 앞에 있지 않아도 찾는다.
+function Find-Main {
+    $best = $null; $area = 0
+    foreach ($h in (KakaoWins)) {
+        if ((HClass $h) -eq "#32770") { continue }
+        if ($MainTitles -notcontains (HTitle $h)) { continue }
+        $r = WinRect $h; $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
+        if ($w -lt 200 -or $ht -lt 300) { continue }
+        if (($w * $ht) -gt $area) { $area = $w * $ht; $best = $h }
+    }
+    return $best
+}
+function Focus-Win($h) {
+    if ((Fg) -eq $h) { return $true }
+    if ([KWin]::IsIconic($h)) { [void][KWin]::ShowWindow($h, 9) }
+    [void][KWin]::SetForegroundWindow($h)
+    if (WaitFor { (Fg) -eq $h } 0.6) { return $true }
+    # Windows 가 창 전환을 막을 때: Alt 키를 누른 상태로 다시 요청하면 허용된다
+    [KWin]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+    [void][KWin]::SetForegroundWindow($h)
+    [KWin]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    return (WaitFor { (Fg) -eq $h } 0.8)
+}
 function Show-Main {
     $h = $script:MainHandle
-    if (($h -ne [IntPtr]::Zero) -and [KWin]::IsWindowVisible($h)) {
-        if ((Fg) -eq $h) { return $true }
-        [void][KWin]::SetForegroundWindow($h)
-        if (WaitFor { (Fg) -eq $h } 0.6) { return $true }
-    }
+    if (($h -ne [IntPtr]::Zero) -and [KWin]::IsWindowVisible($h)) { if (Focus-Win $h) { return $true } }
+    # 이미 화면에 떠 있는 메인 창을 먼저 찾는다 (다시 실행하면 앞으로 나오지 않는 경우가 있음)
+    $m = Find-Main
+    if ($null -ne $m) { if (Focus-Win $m) { $script:MainHandle = $m; return $true } }
+    # 트레이로 숨은 경우: 카카오톡을 다시 실행해 메인 창을 띄운다
     $p = Get-Process -Name KakaoTalk -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $p) { return $false }
+    if (-not $p) { $script:MainNote = "카카오톡 프로세스 없음"; return $false }
     Start-Process -FilePath $p.Path
     $script:MainHandle = [IntPtr]::Zero
-    if (-not (WaitFor { IsMain } 6)) { return $false }
-    $script:MainHandle = Fg
-    return $true
+    if (WaitFor { IsMain } 6) { $script:MainHandle = Fg; return $true }
+    $m = Find-Main
+    if ($null -ne $m) { if (Focus-Win $m) { $script:MainHandle = $m; return $true } }
+    $list = KakaoWins
+    $script:MainNote = ("앞 창 종류='{0}' 카카오톡={1}, 보이는 카카오톡 창 {2}개, 메인 창 후보 {3}" -f (FgClass), (FgIsKakao), @($list).Count, $(if ($null -ne $m) { "있으나 앞으로 못 가져옴" } else { "없음" }))
+    return $false
 }
 function Click-At([int]$x, [int]$y, [switch]$Double) {
     [void][KWin]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 60
@@ -698,6 +729,15 @@ function Find-And-Open([string]$room, [string]$tag, [switch]$Dry) {
         } else {
             $res = Pick-Row (Read-Rows $words (LeftCut)) $room (135 * $script:Scale)
             $script:Why = $res.Why
+            $rn = Norm $room; $bd = 999; $bt = $false; $rowsAll = Read-Rows $words (LeftCut)
+            foreach ($rw in $rowsAll) {
+                if ($res.Box -and $rw -eq $res.Box.Row) { continue }
+                $cn = (Norm $rw.Name) -replace '\d+$', ''
+                if ($cn.Length -lt 2) { continue }
+                $d = Lev $cn $rn
+                if ($d -lt $bd) { $bd = $d; $bt = [bool]$rw.Time }
+            }
+            $script:Diag = ("질문 {0}번째, 읽은 줄 {1}개, 검색칸 글자 {2}, 가장 가까운 줄과 글자 차이 {3}/{4} (그 줄 시각 {5}), 판정 {6}" -f $qn, @($rowsAll).Count, $(if ($res.Box) { "읽힘" } else { "안 읽힘" }), $bd, $rn.Length, $(if ($bt) { "있음" } else { "없음" }), $res.Kind)
             if ($Loud) {
                 if ($res.Box) { Say ("      검색칸으로 본 줄: y={0:0}" -f $res.Box.Row.Y) }
                 foreach ($c in $res.Cands) { Say ("      후보: '{0}' 시각='{1}' y={2:0} ({3})" -f $c.Row.Name, $c.Row.Time, $c.Row.Y, $c.Kind) }
@@ -946,35 +986,48 @@ $modeName = "최근 $Days 일 안에 메시지가 있는 방만"
 if ($KeyProbe) { $modeName = "키 시험(방을 열지 않음)" } elseif ($Check) { $modeName = "점검(방을 열지 않음)" } elseif ($Only) { $modeName = "한 방" } elseif ($SaveProbe) { $modeName = "저장 창 진단(저장하지 않음)" } elseif ($Failed) { $modeName = "시험 목록" } elseif ($Test) { $modeName = "첫 방 시험" } elseif ($All) { $modeName = "전체" }
 Log "시작" "-" ("등록 {0}개, 제외 {1}개, 방식: {2}" -f $registered.Count, $skippedEx, $modeName)
 try {
-    if (-not (Show-Main)) { Log "중단" "-" "카카오톡 메인 창을 열지 못함 (실행/로그인/잠금모드 확인)"; exit 1 }
+    if (-not (Show-Main)) { Log "중단" "-" ("카카오톡 메인 창을 열지 못함 (실행/로그인/잠금모드 확인) [" + $script:MainNote + "]"); exit 1 }
     Init-Dpi $script:MainHandle
     Init-Ocr
     if ($Loud) { Say ("화면 배율 {0}, 글자 인식: {1}" -f $script:Scale, $(if ($script:Ocr) { "사용 가능" } else { "사용 불가 - " + $script:OcrNote })) }
 
     if ($KeyProbe) {
         # 방을 열지 않는다. 검색칸에서 쓰는 키를 2초 간격으로 하나씩 눌러, 어느 키에서 경고음이 나는지 듣는다.
+        # 복사 결과로 각 키가 실제로 무엇을 했는지도 함께 잰다.
         Click-Tab 118
         $probe = "가나다"
         $steps = @(
-            @("1", "Ctrl+F (검색칸으로)", "^f"), @("2", "End", "{END}"), @("3", "Shift+Home (전체 선택)", "+{HOME}"),
-            @("4", "Ctrl+C (복사)", "^c"), @("5", "Ctrl+V (시험 글자 붙여넣기)", "^v"), @("6", "End", "{END}"),
-            @("7", "Shift+Home (전체 선택)", "+{HOME}"), @("8", "Ctrl+C (복사)", "^c"), @("9", "Delete (지우기)", "{DEL}"),
-            @("10", "Ctrl+F (검색칸에 있는 채로 다시)", "^f"), @("11", "Backspace 한 번 (빈 칸)", "{BS}")
+            @("1", "Ctrl+F (검색칸으로)", "^f", ""), @("2", "Ctrl+C (빈 칸에서 복사)", "^c", "copy"),
+            @("3", "Ctrl+V (시험 글자 붙여넣기)", "^v", "paste"), @("4", "Ctrl+C (선택 없이 복사)", "^c", "copy"),
+            @("5", "Ctrl+F (검색칸에 있는 채로 다시)", "^f", ""), @("6", "Ctrl+C (Ctrl+F 뒤 복사)", "^c", "copy"),
+            @("7", "End", "{END}", ""), @("8", "Shift+Home (전체 선택)", "+{HOME}", ""), @("9", "Ctrl+C (선택 뒤 복사)", "^c", "copy"),
+            @("10", "Delete (선택한 글자 지우기)", "{DEL}", ""), @("11", "End (빈 칸)", "{END}", ""),
+            @("12", "Shift+Home (빈 칸)", "+{HOME}", ""), @("13", "Backspace (빈 칸)", "{BS}", "")
         )
-        $copied = ""
+        $got = @{}
         foreach ($st in $steps) {
-            if (-not ((FgIsKakao) -and ((FgClass) -ne "#32770"))) { Say ("   {0}번 전에 카카오톡이 앞에 있지 않아 멈춤: {1}" -f $st[0], (FgInfo)); break }
+            if (-not ((FgIsKakao) -and ((FgClass) -ne "#32770"))) { Say ("   {0}번 전에 카카오톡이 앞에 있지 않아 멈춤: 앞 창 종류={1}" -f $st[0], (FgClass)); break }
             Say ("   {0}번: {1}" -f $st[0], $st[1])
-            if ($st[0] -eq "4" -or $st[0] -eq "8") { ClipSet $Sentinel }
-            if ($st[0] -eq "5") { ClipSet $probe }
+            if ($st[3] -eq "copy") { ClipSet $Sentinel }
+            if ($st[3] -eq "paste") { ClipSet $probe }
             Keys $st[2]
-            if ($st[0] -eq "8") { Start-Sleep -Milliseconds 150; $copied = ClipGet }
+            if ($st[3] -eq "copy") {
+                Start-Sleep -Milliseconds 150; $c = ClipGet
+                $got[$st[0]] = $(if ($c -eq $probe) { "시험 글자 전체" } elseif ($c -eq $Sentinel -or $c -eq "") { "복사된 것 없음" } else { "다른 글자 {0}자" -f $c.Length })
+                Say ("        복사 결과: " + $got[$st[0]])
+            }
             Start-Sleep -Milliseconds 2000
         }
-        if ($copied -eq $probe) { Say "   결과: 전체 선택과 복사가 됨" }
-        else { Say "   결과: 전체 선택 또는 복사가 되지 않음. 시험 글자를 백스페이스 3번으로 지움"; Keys "{END}"; Keys "{BS 3}" }
-        Say "   경고음이 난 번호를 알려 주세요."
+        if ($got["9"] -ne "시험 글자 전체") { Keys "{END}"; Keys "{BS 3}" }       # 지워지지 않았으면 시험 글자 3자만 지운다
+        Say ""
+        Say "[요약: 방 이름 없음]"
+        Say ("   처음 칸에 다른 글자가 남아 있었는가: " + $got["2"])
+        Say ("   Ctrl+F 를 다시 누르면 칸의 글자가 전체 선택되는가: " + $(if ($got["6"] -eq "시험 글자 전체") { "예" } else { "아니오 (" + $got["6"] + ")" }))
+        Say ("   End, Shift+Home 으로 전체 선택이 되는가: " + $(if ($got["9"] -eq "시험 글자 전체") { "예" } else { "아니오 (" + $got["9"] + ")" }))
+        Say "   경고음이 난 번호: (들으신 번호를 적어 주세요)"
+        Set-Content -LiteralPath (Join-Path $PSScriptRoot "key-test-summary.txt") -Value $script:CheckOut -Encoding UTF8
         Log "완료" "-" "키 시험만 함 (방을 열지 않음)"
+        Write-Host ""; Write-Host "끝났습니다. key-test-summary.txt 에 저장되었습니다."
         exit 0
     }
 
@@ -993,7 +1046,10 @@ try {
                 if (-not $scan.Ok) { $unsure[$room] = "채팅 목록을 읽지 못함 (" + $scan.Note + ")"; continue }
                 $s = $scan.Seen[$room]
                 if ($null -eq $s) { if (-not $scan.Done) { $unsure[$room] = "목록을 끝까지 읽지 못했고 이 방이 보이지 않음" }; continue }
-                if ($s.Kind -eq "fuzzy") { $unsure[$room] = "목록의 '" + $s.Name + "' 이(가) 이 방인지 확실하지 않음"; continue }
+                if ($s.Kind -eq "fuzzy") {
+                    $fd = Lev ((Norm $s.Name) -replace '\d+$', '') (Norm $room)
+                    $unsure[$room] = ("목록의 '{0}' 이(가) 이 방인지 확실하지 않음 [글자 차이 {1}/{2}]" -f $s.Name, $fd, (Norm $room).Length); continue
+                }
                 $rk = Recent-Kind $s.Text $now $cutoff
                 if ($rk -eq "unknown") { $unsure[$room] = "이 방의 마지막 메시지 시각을 읽지 못함"; continue }
                 if ($rk -eq "edge") { $unsure[$room] = ("목록에 날짜 '{0}' 만 보여 {1}일(72시간) 안인지 확정할 수 없음" -f $s.Text, $Days); continue }
@@ -1022,12 +1078,13 @@ try {
             foreach ($room in $unsure.Keys) { Say ("     - {0}  ({1})" -f $room, $unsure[$room]) }
             Say ""
             Say "[2] 검색 시험 (방을 열지 않음): test-rooms.txt 의 방"
-            $tally = @{}
+            $tally = @{}; $diags = @()
             if ($missing.Count -gt 0) { Say ("   등록 목록에 없어 건너뜀: " + ($missing -join ", ")) }
             foreach ($room in $testRooms) {
                 Say ("   - {0}" -f $room)
-                $script:LastKind = "none"
+                $script:LastKind = "none"; $script:Diag = "화면을 읽지 못함"
                 $e = Export-Room $room -Dry
+                $diags += $script:Diag
                 if ($e) { Say ("      결과: {0}" -f $e) }
                 if (-not $tally.ContainsKey($script:LastKind)) { $tally[$script:LastKind] = 0 }
                 $tally[$script:LastKind]++
@@ -1042,6 +1099,7 @@ try {
             foreach ($k in $unsure.Keys) { $w = ($unsure[$k] -replace "'[^']*'", "''" -replace '\(.*\)', ''); if (-not $why.ContainsKey($w)) { $why[$w] = 0 }; $why[$w]++ }
             foreach ($k in $why.Keys) { $sum += ("  확인 불가 사유: {0} = {1}개" -f $k.Trim(), $why[$k]) }
             $sum += ("검색 시험 {0}개: 한 줄 고름 {1}, 같은 이름 여러 개 {2}, 못 찾음 {3}, 화면 못 읽음 {4}" -f $testRooms.Count, ([int]$tally["picked"]), ([int]$tally["ambig"]), ([int]$tally["none"]), ([int]$tally["blind"]))
+            $di = 0; foreach ($d in $diags) { $di++; $sum += ("  검색 시험 {0}번: {1}" -f $di, $d) }
             $sum += ("검색칸 방식: {0}" -f $(if ($script:BoxMode -eq "select") { "전체 선택 후 바꿔 넣기 (확인됨)" } else { "전체 선택이 안 되어 글자 수만큼 지우기" }))
             Say ""; Say "[요약: 방 이름 없음]"
             foreach ($ln in $sum) { Say ("   " + $ln) }
