@@ -6,6 +6,7 @@ Claude 대신 Windows 가 정해진 시각에 업무 대화방을 내보내고, 
 
 파일
 - check        방을 하나도 열지 않고, 어떤 방을 열 대상으로 보는지와 검색에서 어느 줄을 고를지만 보여 줍니다.
+- key-test     방을 열지 않고, 검색칸에서 쓰는 키를 2초 간격으로 하나씩 눌러 어느 키에서 경고음이 나는지 확인합니다.
 - test         첫 번째 방 하나만 내보냅니다.
 - test-failed  test-rooms.txt 에 적힌 방만 내보냅니다.
 - save-test    test-rooms.txt 에 적힌 방에서 Ctrl+S 뒤 어떤 창이 뜨는지만 적고 저장은 취소합니다. (save-test-result.txt)
@@ -16,7 +17,7 @@ Claude 대신 Windows 가 정해진 시각에 업무 대화방을 내보내고, 
 
 확인 순서
 1. 이 폴더의 파일을 카카오톡\auto-export 에 덮어씁니다.
-2. check 를 실행하고 같은 폴더에 생기는 check-result.txt 를 봅니다. (방을 열지 않음)
+2. check 를 실행하고 같은 폴더에 생기는 check-summary.txt (방 이름 없는 요약) 를 봅니다. (방을 열지 않음)
 3. save-test 로 저장 창이 뜨는지 봅니다. (저장하지 않음)
 4. test-failed 로 지난번 실패한 방만 시험합니다.
 5. run-now 로 최근 3일 안에 메시지가 있었던 방만 받습니다.

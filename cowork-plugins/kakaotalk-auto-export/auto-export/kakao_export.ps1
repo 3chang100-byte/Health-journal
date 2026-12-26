@@ -19,6 +19,7 @@ param(
     [switch]$Failed,
     [switch]$Check,
     [switch]$SaveProbe,
+    [switch]$KeyProbe,
     [int]$Days = 3,
     [switch]$SelfTest
 )
@@ -326,7 +327,7 @@ $HoldDir    = Join-Path $PSScriptRoot "확인필요"            # 다른 방일 
 $DiagDir    = Join-Path $PSScriptRoot "diag"
 $MainTitles = @("카카오톡", "KakaoTalk")
 $Sentinel   = "~kakao-export~"
-$Loud       = ($Test -or $Failed -or $Check -or $SaveProbe)
+$Loud       = ($Test -or $Failed -or $Check -or $SaveProbe -or $KeyProbe)
 $script:MainHandle = [IntPtr]::Zero
 $script:SearchHandle = [IntPtr]::Zero
 $script:ChatHandle = [IntPtr]::Zero
@@ -338,6 +339,7 @@ $script:BoxLen = 0
 $script:Wrong = @()
 $script:Why = ""
 $script:Blind = $false
+$script:LastKind = ""
 $script:DialogBehind = $false
 $script:ForceBlind = $false
 $script:OcrHits = 0
@@ -448,7 +450,9 @@ function Init-Dpi($h) {
 
 # Windows 에 들어 있는 글자 인식(OCR). 한국어가 없으면 쓰지 않는다.
 function Init-Ocr {
+    $step = "준비"
     try {
+        $step = "Windows 런타임 불러오기"
         Add-Type -AssemblyName System.Runtime.WindowsRuntime
         $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
         $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
@@ -456,14 +460,30 @@ function Init-Ocr {
         $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType = WindowsRuntime]
         $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
         $null = [Windows.Storage.Streams.RandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
-        $null = [Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime]
-        $script:AsTask = [System.WindowsRuntimeExtensions].GetMethods() | Where-Object {
-            $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-        } | Select-Object -First 1
-        $lang = New-Object Windows.Globalization.Language -ArgumentList "ko"
-        $script:Ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
-        if ($null -eq $script:Ocr) { $script:OcrNote = "Windows 에 한국어 글자 인식(OCR)이 설치되어 있지 않음" }
-    } catch { $script:Ocr = $null; $script:OcrNote = "글자 인식(OCR)을 쓸 수 없음: " + $_.Exception.Message }
+        # 비동기 결과를 기다리는 도우미(AsTask)를 이름을 고정하지 않고 찾는다
+        $step = "AsTask 찾기"
+        $script:AsTask = $null
+        $asm = [AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -eq "System.Runtime.WindowsRuntime" } | Select-Object -First 1
+        $types = @()
+        if ($asm) { $types = @($asm.GetType("System.WindowsRuntimeSystemExtensions")) + @($asm.GetExportedTypes()) }
+        foreach ($t in $types) {
+            if ($null -eq $t) { continue }
+            $m = $t.GetMethods() | Where-Object {
+                $_.Name -eq 'AsTask' -and $_.IsStatic -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+            } | Select-Object -First 1
+            if ($m) { $script:AsTask = $m; break }
+        }
+        if ($null -eq $script:AsTask) { throw "AsTask 도우미를 찾지 못함" }
+        $step = "한국어 인식기 만들기"
+        $langs = @([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages)
+        $ko = $langs | Where-Object { ([string]$_.LanguageTag).ToLowerInvariant().StartsWith("ko") } | Select-Object -First 1
+        if ($null -eq $ko) {
+            $script:OcrNote = "Windows 에 한국어 글자 인식이 설치되어 있지 않음 (설치된 언어: " + ((@($langs | ForEach-Object { $_.LanguageTag })) -join ", ") + ")"
+            return
+        }
+        $script:Ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($ko)
+        if ($null -eq $script:Ocr) { $script:OcrNote = "한국어 글자 인식기를 만들지 못함" }
+    } catch { $script:Ocr = $null; $script:OcrNote = "글자 인식을 쓸 수 없음 [" + $step + "]: " + $_.Exception.Message }
 }
 function Await($op, [Type]$type) {
     $task = $script:AsTask.MakeGenericMethod($type).Invoke($null, @($op))
@@ -568,7 +588,7 @@ function Put-Query([string]$text) {
             Keys "{BS 60}"                                    # 칸을 읽을 수 없는 PC: 이 한 번만 넉넉히 지운다
         }
         ClipSet $text; Keys "^v"; $script:BoxLen = $text.Length
-        if ($Loud) { Write-Host "   (검색칸 전체 선택이 되지 않아 글자 수를 세어 지우는 방식으로 바꿈)" }
+        if ($Loud) { Say "      (검색칸 전체 선택이 되지 않아 글자 수를 세어 지우는 방식으로 바꿈)" }
         return $true
     }
     Keys "{END}"
@@ -683,6 +703,7 @@ function Find-And-Open([string]$room, [string]$tag, [switch]$Dry) {
                 foreach ($c in $res.Cands) { Say ("      후보: '{0}' 시각='{1}' y={2:0} ({3})" -f $c.Row.Name, $c.Row.Time, $c.Row.Y, $c.Kind) }
                 Say ("      판단: {0}" -f $res.Why)
             }
+            $script:LastKind = $res.Kind
             if ($res.Kind -eq "ambig") { return "AMBIG" }
             if ($null -eq $res.Row) {
                 if ($qn -eq 1) {
@@ -696,6 +717,7 @@ function Find-And-Open([string]$room, [string]$tag, [switch]$Dry) {
             $pick = $res.Row
         }
         if ($Dry) {
+            $script:LastKind = "picked"; if ($blind) { $script:LastKind = "blind" }
             if ($blind) { Say "      화면 글자를 읽지 못함: 기본 실행에서는 이 방을 열지 않습니다" }
             return "DRY"
         }
@@ -900,7 +922,7 @@ elseif ($Failed -or $Check -or $SaveProbe) {
 }
 elseif ($Test) { $rooms = @($rooms | Select-Object -First 1); $forced = $true }
 elseif ($All) { $forced = $true }
-if ($rooms.Count -eq 0 -and -not $Check) { Log "중단" "-" "열 방이 없음 (업무_대화방 목록 또는 test-rooms.txt 확인)"; exit 1 }
+if ($rooms.Count -eq 0 -and -not $Check -and -not $KeyProbe) { Log "중단" "-" "열 방이 없음 (업무_대화방 목록 또는 test-rooms.txt 확인)"; exit 1 }
 if ((Fg) -eq [IntPtr]::Zero) { Log "중단" "-" "화면이 잠겨 있거나 꺼져 있음"; exit 1 }
 if (-not (Get-Process -Name KakaoTalk -ErrorAction SilentlyContinue)) { Log "중단" "-" "카카오톡이 실행 중이 아님"; exit 1 }
 New-Item -ItemType Directory -Force -Path $ExportDir | Out-Null
@@ -921,13 +943,40 @@ $clip = $null; try { $clip = Get-Clipboard -Raw } catch {}
 $runStart = Get-Date
 $okCount = 0; $failCount = 0; $skipCount = 0; $streak = 0; $unsure = @{}; $probeCount = 0
 $modeName = "최근 $Days 일 안에 메시지가 있는 방만"
-if ($Check) { $modeName = "점검(방을 열지 않음)" } elseif ($Only) { $modeName = "한 방" } elseif ($SaveProbe) { $modeName = "저장 창 진단(저장하지 않음)" } elseif ($Failed) { $modeName = "시험 목록" } elseif ($Test) { $modeName = "첫 방 시험" } elseif ($All) { $modeName = "전체" }
+if ($KeyProbe) { $modeName = "키 시험(방을 열지 않음)" } elseif ($Check) { $modeName = "점검(방을 열지 않음)" } elseif ($Only) { $modeName = "한 방" } elseif ($SaveProbe) { $modeName = "저장 창 진단(저장하지 않음)" } elseif ($Failed) { $modeName = "시험 목록" } elseif ($Test) { $modeName = "첫 방 시험" } elseif ($All) { $modeName = "전체" }
 Log "시작" "-" ("등록 {0}개, 제외 {1}개, 방식: {2}" -f $registered.Count, $skippedEx, $modeName)
 try {
     if (-not (Show-Main)) { Log "중단" "-" "카카오톡 메인 창을 열지 못함 (실행/로그인/잠금모드 확인)"; exit 1 }
     Init-Dpi $script:MainHandle
     Init-Ocr
     if ($Loud) { Say ("화면 배율 {0}, 글자 인식: {1}" -f $script:Scale, $(if ($script:Ocr) { "사용 가능" } else { "사용 불가 - " + $script:OcrNote })) }
+
+    if ($KeyProbe) {
+        # 방을 열지 않는다. 검색칸에서 쓰는 키를 2초 간격으로 하나씩 눌러, 어느 키에서 경고음이 나는지 듣는다.
+        Click-Tab 118
+        $probe = "가나다"
+        $steps = @(
+            @("1", "Ctrl+F (검색칸으로)", "^f"), @("2", "End", "{END}"), @("3", "Shift+Home (전체 선택)", "+{HOME}"),
+            @("4", "Ctrl+C (복사)", "^c"), @("5", "Ctrl+V (시험 글자 붙여넣기)", "^v"), @("6", "End", "{END}"),
+            @("7", "Shift+Home (전체 선택)", "+{HOME}"), @("8", "Ctrl+C (복사)", "^c"), @("9", "Delete (지우기)", "{DEL}"),
+            @("10", "Ctrl+F (검색칸에 있는 채로 다시)", "^f"), @("11", "Backspace 한 번 (빈 칸)", "{BS}")
+        )
+        $copied = ""
+        foreach ($st in $steps) {
+            if (-not ((FgIsKakao) -and ((FgClass) -ne "#32770"))) { Say ("   {0}번 전에 카카오톡이 앞에 있지 않아 멈춤: {1}" -f $st[0], (FgInfo)); break }
+            Say ("   {0}번: {1}" -f $st[0], $st[1])
+            if ($st[0] -eq "4" -or $st[0] -eq "8") { ClipSet $Sentinel }
+            if ($st[0] -eq "5") { ClipSet $probe }
+            Keys $st[2]
+            if ($st[0] -eq "8") { Start-Sleep -Milliseconds 150; $copied = ClipGet }
+            Start-Sleep -Milliseconds 2000
+        }
+        if ($copied -eq $probe) { Say "   결과: 전체 선택과 복사가 됨" }
+        else { Say "   결과: 전체 선택 또는 복사가 되지 않음. 시험 글자를 백스페이스 3번으로 지움"; Keys "{END}"; Keys "{BS 3}" }
+        Say "   경고음이 난 번호를 알려 주세요."
+        Log "완료" "-" "키 시험만 함 (방을 열지 않음)"
+        exit 0
+    }
 
     # ---- 새 메시지가 있는 방 고르기 ----
     $targets = $rooms
@@ -973,16 +1022,34 @@ try {
             foreach ($room in $unsure.Keys) { Say ("     - {0}  ({1})" -f $room, $unsure[$room]) }
             Say ""
             Say "[2] 검색 시험 (방을 열지 않음): test-rooms.txt 의 방"
+            $tally = @{}
             if ($missing.Count -gt 0) { Say ("   등록 목록에 없어 건너뜀: " + ($missing -join ", ")) }
             foreach ($room in $testRooms) {
                 Say ("   - {0}" -f $room)
+                $script:LastKind = "none"
                 $e = Export-Room $room -Dry
                 if ($e) { Say ("      결과: {0}" -f $e) }
+                if (-not $tally.ContainsKey($script:LastKind)) { $tally[$script:LastKind] = 0 }
+                $tally[$script:LastKind]++
             }
+            # 이름이 들어가지 않는 요약: 이 부분만 전달해도 된다
+            $sum = @()
+            $sum += ("글자 인식: {0}" -f $(if ($script:Ocr) { "사용 가능" } else { "사용 불가 - " + $script:OcrNote }))
+            $sum += ("화면 배율: {0}" -f $script:Scale)
+            if ($scan) { $sum += ("목록: {0}쪽, 줄 {1}개, 시각 읽힌 줄 {2}개, 끝까지 읽음 {3}, 믿을 수 있음 {4}" -f $scan.Pages, $scan.Lines, $scan.Times, $scan.Done, $scan.Ok) }
+            $sum += ("등록 방 {0}개 가운데: 열 방 {1}, 열지 않을 방 {2}, 확인 불가 {3}" -f $rooms.Count, $newRooms.Count, ($rooms.Count - $newRooms.Count - $unsure.Count), $unsure.Count)
+            $why = @{}
+            foreach ($k in $unsure.Keys) { $w = ($unsure[$k] -replace "'[^']*'", "''" -replace '\(.*\)', ''); if (-not $why.ContainsKey($w)) { $why[$w] = 0 }; $why[$w]++ }
+            foreach ($k in $why.Keys) { $sum += ("  확인 불가 사유: {0} = {1}개" -f $k.Trim(), $why[$k]) }
+            $sum += ("검색 시험 {0}개: 한 줄 고름 {1}, 같은 이름 여러 개 {2}, 못 찾음 {3}, 화면 못 읽음 {4}" -f $testRooms.Count, ([int]$tally["picked"]), ([int]$tally["ambig"]), ([int]$tally["none"]), ([int]$tally["blind"]))
+            $sum += ("검색칸 방식: {0}" -f $(if ($script:BoxMode -eq "select") { "전체 선택 후 바꿔 넣기 (확인됨)" } else { "전체 선택이 안 되어 글자 수만큼 지우기" }))
+            Say ""; Say "[요약: 방 이름 없음]"
+            foreach ($ln in $sum) { Say ("   " + $ln) }
+            Set-Content -LiteralPath (Join-Path $PSScriptRoot "check-summary.txt") -Value $sum -Encoding UTF8
             Clear-Box
             Set-Content -LiteralPath (Join-Path $PSScriptRoot "check-result.txt") -Value $script:CheckOut -Encoding UTF8
             Log "완료" "-" "점검만 함 (방을 열지 않음)"
-            Write-Host ""; Write-Host "끝났습니다. 같은 폴더의 check-result.txt 에 위 내용이 저장되었습니다."
+            Write-Host ""; Write-Host "끝났습니다. check-result.txt (전체) 와 check-summary.txt (방 이름 없는 요약) 가 저장되었습니다."
             exit 0
         }
         $targets = @($rooms | Where-Object { $newRooms -contains $_ })
