@@ -8,6 +8,8 @@
 #   -All       모든 방을 연다
 #   -Test      첫 번째 방 하나만, 자세한 출력
 #   -Failed    test-rooms.txt 에 적힌 방만, 자세한 출력
+#   -SaveProbe test-rooms.txt 에 적힌 방에서 Ctrl+S 뒤 어떤 창이 뜨는지만 기록하고, 저장은 취소한다
+#   위 시험들도 최근 3일 안에 메시지가 확인된 방만 연다. 3일 기준을 건너뛰는 것은 -All 뿐이다.
 #   -Check     방을 하나도 열지 않고 판정 결과만 보여 준다
 param(
     [string]$Folder = (Split-Path -Parent $PSScriptRoot),
@@ -16,6 +18,7 @@ param(
     [switch]$All,
     [switch]$Failed,
     [switch]$Check,
+    [switch]$SaveProbe,
     [int]$Days = 3,
     [switch]$SelfTest
 )
@@ -113,6 +116,25 @@ function Parse-RowTime([string]$text, [datetime]$now) {
     return $null
 }
 
+# 같은 표시를 "그 메시지가 가장 일찍 왔을 수 있는 시각"으로 바꾼다 (어제·날짜는 그날 0시)
+function Parse-RowEarliest([string]$text, [datetime]$now) {
+    $dt = Parse-RowTime $text $now
+    if ($null -eq $dt) { return $null }
+    $s = ($text -replace '\s', '')
+    if ($s -match '^(오전|오후)') { return $dt }
+    if ($s -match '^\d{1,2}:\d{2}$') { return $now.Date }
+    return $dt.Date
+}
+# 최근 N일 안인지: "in"(확실히 안) / "out"(확실히 밖) / "edge"(날짜만 보여 확정할 수 없음) / "unknown"(못 읽음)
+function Recent-Kind([string]$text, [datetime]$now, [datetime]$cutoff) {
+    $late = Parse-RowTime $text $now
+    if ($null -eq $late) { return "unknown" }
+    $early = Parse-RowEarliest $text $now
+    if ($early -ge $cutoff) { return "in" }
+    if ($late -lt $cutoff) { return "out" }
+    return "edge"
+}
+
 # 글자 조각(단어)들을 화면의 한 줄씩으로 묶고, 줄 끝의 시각 표시를 떼어 낸다
 function Read-Rows($words, [double]$leftCut) {
     $ws = @($words | Where-Object { ($_.X + $_.W / 2) -ge $leftCut } | Sort-Object { $_.Y + $_.H / 2 })
@@ -204,6 +226,14 @@ if ($SelfTest) {
     T "time date" (Parse-RowTime "2026-12-20" $now).ToString("MM-dd HH:mm") "12-20 23:59"
     T "time md" (Parse-RowTime "12월 31일" $now).ToString("yyyy-MM-dd") "2025-12-31"
     T "time junk" ($null -eq (Parse-RowTime "안녕하세요" $now)) "True"
+    $cut = $now.AddDays(-3)      # 12-23 22:00
+    T "recent today" (Recent-Kind "오후 9:36" $now $cut) "in"
+    T "recent yesterday" (Recent-Kind "어제" $now $cut) "in"
+    T "recent 2 days ago" (Recent-Kind "2026-12-24" $now $cut) "in"
+    T "recent boundary day" (Recent-Kind "2026-12-23" $now $cut) "edge"
+    T "recent boundary md" (Recent-Kind "12월 23일" $now $cut) "edge"
+    T "recent old" (Recent-Kind "2026-12-22" $now $cut) "out"
+    T "recent unreadable" (Recent-Kind "" $now $cut) "unknown"
     T "redact key" (Redact "x sk-abcDEF1234567890xyz y") "x [가림] y"
     T "redact long" (Redact "값 AbCd1234EfGh5678IjKl9012MnOp 끝") "값 [가림] 끝"
     T "redact keeps file" (Redact "성공 | 도전! | 자동_도전!_20261226-2136.txt") "성공 | 도전! | 자동_도전!_20261226-2136.txt"
@@ -276,6 +306,13 @@ public static class KWin {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  public static System.Collections.Generic.List<IntPtr> Tops() {
+    var r = new System.Collections.Generic.List<IntPtr>();
+    EnumWindows(delegate(IntPtr h, IntPtr l) { if (IsWindowVisible(h)) r.Add(h); return true; }, IntPtr.Zero);
+    return r;
+  }
 }
 "@
 
@@ -289,7 +326,7 @@ $HoldDir    = Join-Path $PSScriptRoot "확인필요"            # 다른 방일 
 $DiagDir    = Join-Path $PSScriptRoot "diag"
 $MainTitles = @("카카오톡", "KakaoTalk")
 $Sentinel   = "~kakao-export~"
-$Loud       = ($Test -or $Failed -or $Check)
+$Loud       = ($Test -or $Failed -or $Check -or $SaveProbe)
 $script:MainHandle = [IntPtr]::Zero
 $script:SearchHandle = [IntPtr]::Zero
 $script:ChatHandle = [IntPtr]::Zero
@@ -301,6 +338,7 @@ $script:BoxLen = 0
 $script:Wrong = @()
 $script:Why = ""
 $script:Blind = $false
+$script:DialogBehind = $false
 $script:ForceBlind = $false
 $script:OcrHits = 0
 $script:OcrMiss = 0
@@ -338,6 +376,33 @@ function FgInfo { "제목='{0}' 종류='{1}' 카카오톡={2} 메인={3}" -f (Fg
 function Dbg($step) { if ($Loud) { Write-Host ("   [{0}] {1}" -f $step, (FgInfo)) } }
 function Keys($k) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 110 }
 function Px([double]$v) { [int][math]::Round($v * $script:Scale) }
+function HTitle($h) { $b = New-Object System.Text.StringBuilder 512; [void][KWin]::GetWindowText($h, $b, 512); $b.ToString() }
+function HClass($h) { $b = New-Object System.Text.StringBuilder 256; [void][KWin]::GetClassName($h, $b, 256); $b.ToString() }
+# 화면에 보이는 카카오톡 창 전부 (앞에 있지 않은 창 포함)
+function KakaoWins {
+    $ids = @(Get-Process -Name KakaoTalk -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+    $out = @()
+    foreach ($h in [KWin]::Tops()) {
+        $procId = 0; [void][KWin]::GetWindowThreadProcessId($h, [ref]$procId)
+        if ($ids -contains [int]$procId) { $out += $h }
+    }
+    return ,$out
+}
+function KakaoWinsText {
+    $list = KakaoWins
+    return ((@($list | ForEach-Object { $r = WinRect $_; "'{0}'/{1}/{2}x{3}" -f (HTitle $_), (HClass $_), ($r.Right - $r.Left), ($r.Bottom - $r.Top) })) -join ", ")
+}
+function Find-Dialog { $list = KakaoWins; return (@($list | Where-Object { (HClass $_) -eq "#32770" }) | Select-Object -First 1) }
+# 저장 창을 기다린다. 창이 열렸는데 앞으로 나오지 않은 경우에는 앞으로 가져온다.
+function Wait-Dialog([double]$sec) {
+    if (WaitFor { IsDialog } $sec) { return $true }
+    $d = Find-Dialog
+    if ($null -ne $d) {
+        [void][KWin]::SetForegroundWindow($d)
+        if (WaitFor { IsDialog } 2) { $script:DialogBehind = $true; return $true }
+    }
+    return $false
+}
 function WinRect($h) { $r = New-Object KRect; [void][KWin]::GetWindowRect($h, [ref]$r); return $r }
 
 # 클립보드: 쓰지 못하면 붙여넣기를 하지 않는다 (사용자가 복사해 둔 내용이 카카오톡에 붙지 않도록)
@@ -670,25 +735,55 @@ function Save-Room([string]$room, [datetime]$started) {
         Log "참고" $room ("방 위에 다른 창이 떠 있었음: " + $seen0)
     }
     $chatClass = FgClass
+    if ($SaveProbe) {
+        # 진단만: Ctrl+S 뒤에 어떤 창이 뜨는지 적고, 저장 창이 뜨면 취소한다. 파일은 만들지 않는다.
+        $cr = WinRect $script:ChatHandle
+        Say ("      방 창: 종류={0}, 크기={1}x{2}" -f $chatClass, ($cr.Right - $cr.Left), ($cr.Bottom - $cr.Top))
+        Say ("      Ctrl+S 전 카카오톡 창: " + (KakaoWinsText))
+        Keys "^s"
+        $t0 = Get-Date
+        foreach ($ms in @(400, 600, 1000, 2000, 2000)) {
+            Start-Sleep -Milliseconds $ms
+            Say ("      {0:0.0}초 뒤 앞 창: {1}" -f ((Get-Date) - $t0).TotalSeconds, (FgInfo))
+            if (IsDialog) { break }
+        }
+        Say ("      Ctrl+S 뒤 카카오톡 창: " + (KakaoWinsText))
+        Shot "saveprobe"
+        $d = Find-Dialog
+        if (IsDialog) { Say "      결과: 저장 창이 열리고 앞에 나옴 (정상)"; Keys "{ESC}" }
+        elseif ($null -ne $d) {
+            Say "      결과: 저장 창이 열렸지만 앞으로 나오지 않음"
+            [void][KWin]::SetForegroundWindow($d); Start-Sleep -Milliseconds 500
+            if (IsDialog) { Keys "{ESC}" }
+        }
+        elseif (IsPopup) { Say "      결과: 저장 창 대신 다른 안내 창이 뜸"; Keys "{ESC}" }
+        else { Say "      결과: 저장 창이 생기지 않음" }
+        Start-Sleep -Milliseconds 500
+        [void][KWin]::SetForegroundWindow($script:ChatHandle)
+        [void](WaitFor { IsChatFg } 2)
+        if (IsChatFg) { Keys "{ESC}" }
+        return "PROBE"
+    }
     $safe = ($room -replace '[\\/:*?"<>|]', '_')
     $name = "자동_{0}_{1}.txt" -f $safe, (Get-Date -Format "yyyyMMdd-HHmm")
     $path = Join-Path $ExportDir $name
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
     Keys "^s"
-    if (-not (WaitFor { IsDialog } 5)) {
+    if (-not (Wait-Dialog 5)) {
         $seen1 = FgInfo
         Dbg "저장 창 안 뜸(1차)"; Shot "nosave"
         if (IsPopup) { Keys "{ESC}"; Start-Sleep -Milliseconds 300 }      # 방 위에 뜬 안내 창이 키를 가로챈 경우
         [void][KWin]::SetForegroundWindow($script:ChatHandle)
         Start-Sleep -Milliseconds 900
         if (IsChatFg) { Keys "^s" }
-        if (-not (WaitFor { IsDialog } 6)) {
+        if (-not (Wait-Dialog 6)) {
             $seen2 = FgInfo
             if (IsChatFg) { Keys "{ESC}" }
             return ("방은 열렸으나 내보내기(저장) 창이 열리지 않음 [방 창 종류={0}; 1차 {1}; 2차 {2}]" -f $chatClass, $seen1, $seen2)
         }
         Log "참고" $room "저장 창이 두 번째 시도에서 열림"
     }
+    if ($script:DialogBehind) { Log "참고" $room "저장 창이 뒤에 열려 앞으로 가져옴"; $script:DialogBehind = $false }
     ClipSet $path
     Dbg "저장 창"
     Keys "^a"; Keys "^v"
@@ -797,11 +892,11 @@ $skippedEx = $registered.Count - $rooms.Count
 $forced = $false
 $script:Forced = $false
 if ($Only) { $rooms = @($rooms | Where-Object { $_ -eq $Only }); $forced = $true }
-elseif ($Failed -or $Check) {
+elseif ($Failed -or $Check -or $SaveProbe) {
     $want = Read-List $TestRoomsPath
     $missing = @($want | Where-Object { $rooms -notcontains $_ })
     $testRooms = @($rooms | Where-Object { $want -contains $_ })           # 등록되지 않은 방은 시험에서도 열지 않는다
-    if ($Failed) { $rooms = $testRooms; $forced = $true }
+    if ($Failed -or $SaveProbe) { $rooms = $testRooms; $forced = $true }
 }
 elseif ($Test) { $rooms = @($rooms | Select-Object -First 1); $forced = $true }
 elseif ($All) { $forced = $true }
@@ -824,9 +919,9 @@ foreach ($room in $registered) {
 
 $clip = $null; try { $clip = Get-Clipboard -Raw } catch {}
 $runStart = Get-Date
-$okCount = 0; $failCount = 0; $skipCount = 0; $streak = 0; $unsure = @{}
+$okCount = 0; $failCount = 0; $skipCount = 0; $streak = 0; $unsure = @{}; $probeCount = 0
 $modeName = "최근 $Days 일 안에 메시지가 있는 방만"
-if ($Check) { $modeName = "점검(방을 열지 않음)" } elseif ($Only) { $modeName = "한 방" } elseif ($Failed) { $modeName = "시험 목록" } elseif ($Test) { $modeName = "첫 방 시험" } elseif ($All) { $modeName = "전체" }
+if ($Check) { $modeName = "점검(방을 열지 않음)" } elseif ($Only) { $modeName = "한 방" } elseif ($SaveProbe) { $modeName = "저장 창 진단(저장하지 않음)" } elseif ($Failed) { $modeName = "시험 목록" } elseif ($Test) { $modeName = "첫 방 시험" } elseif ($All) { $modeName = "전체" }
 Log "시작" "-" ("등록 {0}개, 제외 {1}개, 방식: {2}" -f $registered.Count, $skippedEx, $modeName)
 try {
     if (-not (Show-Main)) { Log "중단" "-" "카카오톡 메인 창을 열지 못함 (실행/로그인/잠금모드 확인)"; exit 1 }
@@ -836,9 +931,9 @@ try {
 
     # ---- 새 메시지가 있는 방 고르기 ----
     $targets = $rooms
-    $script:Forced = $forced
+    $script:Forced = [bool]$All
     $unsure = @{}                       # 방 -> 확인하지 못한 이유 (이 방들은 열지 않는다)
-    if (-not $forced) {
+    if (-not $All) {
         $now = Get-Date
         $cutoff = $now.AddDays(-1 * $Days)       # 이 시각 이후에 메시지가 있었던 방만 연다
         $cand = $rooms
@@ -850,8 +945,10 @@ try {
                 $s = $scan.Seen[$room]
                 if ($null -eq $s) { if (-not $scan.Done) { $unsure[$room] = "목록을 끝까지 읽지 못했고 이 방이 보이지 않음" }; continue }
                 if ($s.Kind -eq "fuzzy") { $unsure[$room] = "목록의 '" + $s.Name + "' 이(가) 이 방인지 확실하지 않음"; continue }
-                if ($null -eq $s.Time) { $unsure[$room] = "이 방의 마지막 메시지 시각을 읽지 못함"; continue }
-                if ($s.Time -ge $cutoff) { $newRooms += $room }
+                $rk = Recent-Kind $s.Text $now $cutoff
+                if ($rk -eq "unknown") { $unsure[$room] = "이 방의 마지막 메시지 시각을 읽지 못함"; continue }
+                if ($rk -eq "edge") { $unsure[$room] = ("목록에 날짜 '{0}' 만 보여 {1}일(72시간) 안인지 확정할 수 없음" -f $s.Text, $Days); continue }
+                if ($rk -eq "in") { $newRooms += $room }
             }
         }
         if ($Check) {
@@ -891,13 +988,16 @@ try {
         $targets = @($rooms | Where-Object { $newRooms -contains $_ })
         $skipCount = $rooms.Count - $targets.Count - $unsure.Count
         foreach ($room in $unsure.Keys) { Log "확인불가" $room ($unsure[$room] + " - 열지 않음") }
+        if ($Loud) { foreach ($room in @($rooms | Where-Object { ($targets -notcontains $_) -and -not $unsure.ContainsKey($_) })) { Log "열지않음" $room ("최근 {0}일 안에 메시지가 없음" -f $Days) } }
         Log "판정" "-" ("최근 {3}일 안에 메시지가 있어 열 방 {0}개, 없어서 열지 않는 방 {1}개, 확인 불가 {2}개" -f $targets.Count, $skipCount, $unsure.Count, $Days)
     }
 
     $done = 0
     foreach ($room in $targets) {
         $err = $null
+        if ($SaveProbe) { Say ("   - {0}" -f $room) }
         try { $err = Export-Room $room } catch { $err = "오류: " + $_.Exception.Message }
+        if ($err -eq "PROBE") { $probeCount++; $done++; continue }
         if ($err -eq "NOMAIN") { $err = "카카오톡 메인 창을 열지 못함 (실행/로그인/잠금모드 확인)"; $streak++ } else { $streak = 0 }
         if ($err) { Log "실패" $room $err; $failCount++ } else { $okCount++ }
         $done++
@@ -907,6 +1007,11 @@ try {
         if ((-not $Loud) -and ($done % 5 -eq 0)) { Write-Host ("{0}/{1} ..." -f $done, $targets.Count) }
     }
     if ($targets.Count -gt 0) { try { Clear-Box } catch {} }
+    if ($SaveProbe) {
+        foreach ($room in $unsure.Keys) { Say ("   - {0}: 확인 불가라 열지 않음 ({1})" -f $room, $unsure[$room]) }
+        Say ("저장 창 진단 {0}개 방, 열지 않은 방 {1}개" -f $probeCount, ($rooms.Count - $probeCount))
+        Set-Content -LiteralPath (Join-Path $PSScriptRoot "save-test-result.txt") -Value $script:CheckOut -Encoding UTF8
+    }
 } finally {
     Save-Memo
     try { if ($clip) { Set-Clipboard -Value $clip } else { Set-Clipboard -Value " " } } catch {}
