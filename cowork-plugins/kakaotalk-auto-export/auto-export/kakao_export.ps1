@@ -3,7 +3,8 @@
 # 메시지 입력창에는 아무것도 입력하지 않는다. 창이 예상과 다르면 그 방은 건너뛴다.
 #
 # 실행 방식
-#   (기본)     채팅 목록의 "마지막 메시지 시각"을 읽어 새 메시지가 있는 방만 연다
+#   (기본)     채팅 목록의 "마지막 메시지 시각"을 읽어, 최근 3일 안에 메시지가 있었던 방만 연다 (읽음 여부와 무관).
+#              확실하지 않으면 열지 않고 "확인불가"로 남긴다
 #   -All       모든 방을 연다
 #   -Test      첫 번째 방 하나만, 자세한 출력
 #   -Failed    test-rooms.txt 에 적힌 방만, 자세한 출력
@@ -15,7 +16,7 @@ param(
     [switch]$All,
     [switch]$Failed,
     [switch]$Check,
-    [int]$SweepDays = 7,
+    [int]$Days = 3,
     [switch]$SelfTest
 )
 $ErrorActionPreference = "Stop"
@@ -556,10 +557,11 @@ function Scan-List($roomList, [datetime]$now, [datetime]$cutoff) {
             $dt = $null; if ($row.Time) { $dt = Parse-RowTime $row.Time $now }
             if ($null -ne $dt) { $pageTimes += $dt; $out.Times++ }
             foreach ($room in $roomList) {
-                if (-not (Best-Kind $row $room)) { continue }
+                $kind = Best-Kind $row $room
+                if (-not $kind) { continue }
                 $old = $out.Seen[$room]
                 if ($null -eq $old -or ($null -ne $dt -and ($null -eq $old.Time -or $dt -gt $old.Time))) {
-                    $out.Seen[$room] = [pscustomobject]@{ Time = $dt; Text = $row.Time; Name = $row.Name }
+                    $out.Seen[$room] = [pscustomobject]@{ Time = $dt; Text = $row.Time; Name = $row.Name; Kind = $kind }
                 }
             }
         }
@@ -622,12 +624,6 @@ function Find-And-Open([string]$room, [string]$tag, [switch]$Dry) {
                     $fn = Norm $first
                     $script:Similar = @($res.Cands | ForEach-Object { $_.Row.Name })
                     $allRows = Read-Rows $words (LeftCut)
-                    $script:OcrMiss++
-                    # 전체 실행에서 글자 인식으로 한 방도 못 찾고 세 번 연달아 놓치면, 인식이 안 되는 PC 로 보고 예전 방식으로 바꾼다
-                    if (-not $Loud -and $script:OcrHits -eq 0 -and $script:OcrMiss -ge 3 -and -not $script:ForceBlind) {
-                        $script:ForceBlind = $true
-                        Log "참고" "-" "화면 글자 인식으로 방을 찾지 못해, 첫 검색 결과를 열고 창 제목으로 확인하는 방식으로 바꿈"
-                    }
                     if ($fn.Length -ge 3) { $script:Similar += @($allRows | Where-Object { $_.Y -ge (135 * $script:Scale) -and $_.Time -and (Norm $_.Name).Contains($fn) } | ForEach-Object { $_.Name }) }
                 }
                 continue
@@ -635,9 +631,10 @@ function Find-And-Open([string]$room, [string]$tag, [switch]$Dry) {
             $pick = $res.Row
         }
         if ($Dry) {
-            if ($blind) { Say "      글자 인식을 쓸 수 없어 첫 결과를 열고 제목으로만 확인하게 됩니다" }
+            if ($blind) { Say "      화면 글자를 읽지 못함: 기본 실행에서는 이 방을 열지 않습니다" }
             return "DRY"
         }
+        if ($blind -and -not $script:Forced) { $script:Why = "검색 결과 화면을 읽지 못해 열지 않음"; return "UNSURE" }
         if ($pick) {
             $r = WinRect $win
             Click-At ($r.Left + [int](($pick.X + $pick.X2) / 2)) ($r.Top + [int]$pick.Y) -Double
@@ -741,6 +738,7 @@ function Export-Room([string]$room, [switch]$Dry) {
             if (-not (IsMain)) { Close-Wrong; continue }
             $r = Find-And-Open $room "$n" -Dry:$Dry
             if ($r -eq "DRY") { return $null }
+            if ($r -eq "UNSURE") { $last = $script:Why; break }
             if ($r -eq "AMBIG") { $last = $script:Why + ". 카카오톡에서 한쪽 방 이름을 바꿔 구분해 주세요"; break }
             if ($r -eq "WRONG") { $opens++; $last = "이름이 다른 방이 열려 닫음"; continue }
             if ($r -eq "NONE") { continue }
@@ -797,6 +795,7 @@ $excluded = Read-List $ExcludePath
 $rooms = @($registered | Where-Object { $excluded -notcontains $_ })
 $skippedEx = $registered.Count - $rooms.Count
 $forced = $false
+$script:Forced = $false
 if ($Only) { $rooms = @($rooms | Where-Object { $_ -eq $Only }); $forced = $true }
 elseif ($Failed -or $Check) {
     $want = Read-List $TestRoomsPath
@@ -825,8 +824,8 @@ foreach ($room in $registered) {
 
 $clip = $null; try { $clip = Get-Clipboard -Raw } catch {}
 $runStart = Get-Date
-$okCount = 0; $failCount = 0; $skipCount = 0; $streak = 0
-$modeName = "새 메시지가 있는 방만"
+$okCount = 0; $failCount = 0; $skipCount = 0; $streak = 0; $unsure = @{}
+$modeName = "최근 $Days 일 안에 메시지가 있는 방만"
 if ($Check) { $modeName = "점검(방을 열지 않음)" } elseif ($Only) { $modeName = "한 방" } elseif ($Failed) { $modeName = "시험 목록" } elseif ($Test) { $modeName = "첫 방 시험" } elseif ($All) { $modeName = "전체" }
 Log "시작" "-" ("등록 {0}개, 제외 {1}개, 방식: {2}" -f $registered.Count, $skippedEx, $modeName)
 try {
@@ -837,51 +836,44 @@ try {
 
     # ---- 새 메시지가 있는 방 고르기 ----
     $targets = $rooms
+    $script:Forced = $forced
+    $unsure = @{}                       # 방 -> 확인하지 못한 이유 (이 방들은 열지 않는다)
     if (-not $forced) {
         $now = Get-Date
-        $due = @(); $cand = @()
-        foreach ($room in $rooms) {
-            $m = $script:Memo[$room]
-            if (-not $m -or -not $m.last) { $due += $room; continue }                       # 한 번도 못 받은 방
-            if ($SweepDays -gt 0 -and ([datetime]$m.last) -lt $now.AddDays(-1 * $SweepDays)) { $due += $room; continue }   # 오래 안 받은 방
-            $cand += $room
-        }
+        $cutoff = $now.AddDays(-1 * $Days)       # 이 시각 이후에 메시지가 있었던 방만 연다
+        $cand = $rooms
         $newRooms = @(); $scan = $null
         if ($cand.Count -gt 0) {
-            $cutoff = (@($cand | ForEach-Object { [datetime]$script:Memo[$_].last }) | Sort-Object | Select-Object -First 1)
-            $cutoff = $cutoff.AddSeconds(-1 * $cutoff.Second)
             $scan = Scan-List $cand $now $cutoff
-            if (-not $scan.Ok) {
-                $newRooms = $cand       # 판정할 수 없으면 빠뜨리지 않도록 전부 받는다
-                Log "판정" "-" ("새 메시지를 가려낼 수 없어 전체를 받음: {0}" -f $scan.Note)
-            } else {
-                foreach ($room in $cand) {
-                    $s = $scan.Seen[$room]; $lastAt = [datetime]$script:Memo[$room].last
-                    $lastAt = $lastAt.AddSeconds(-1 * $lastAt.Second)      # 목록 시각은 분 단위라 같은 분이면 다시 받는다
-                    if ($null -eq $s) { if (-not $scan.Done) { $newRooms += $room }; continue }      # 끝까지 못 읽었으면 안 보인 방도 받는다
-                    if ($null -eq $s.Time -or $s.Time -ge $lastAt) { $newRooms += $room }
-                }
+            foreach ($room in $cand) {
+                if (-not $scan.Ok) { $unsure[$room] = "채팅 목록을 읽지 못함 (" + $scan.Note + ")"; continue }
+                $s = $scan.Seen[$room]
+                if ($null -eq $s) { if (-not $scan.Done) { $unsure[$room] = "목록을 끝까지 읽지 못했고 이 방이 보이지 않음" }; continue }
+                if ($s.Kind -eq "fuzzy") { $unsure[$room] = "목록의 '" + $s.Name + "' 이(가) 이 방인지 확실하지 않음"; continue }
+                if ($null -eq $s.Time) { $unsure[$room] = "이 방의 마지막 메시지 시각을 읽지 못함"; continue }
+                if ($s.Time -ge $cutoff) { $newRooms += $room }
             }
         }
         if ($Check) {
             Say ""
             Say "[1] 채팅 목록 읽기 (방을 열지 않음)"
-            if ($null -eq $scan) { Say "   비교할 방이 없음 (모든 방이 처음이거나 받은 지 오래됨)" }
+            if ($null -eq $scan) { Say "   대상 방이 없음" }
             else {
                 Say ("   읽은 화면 {0}쪽, 줄 {1}개, 시각이 읽힌 줄 {2}개, 끝까지 읽음: {3} {4}" -f $scan.Pages, $scan.Lines, $scan.Times, $scan.Done, $scan.Note)
-                Say ("   새 메시지 있음으로 본 방 {0}개" -f $newRooms.Count)
+                Say ("   최근 {1}일 안에 메시지가 있어 열 방 {0}개" -f $newRooms.Count, $Days)
                 foreach ($room in $newRooms) {
                     $s = $scan.Seen[$room]; $tx = "목록에서 못 봄"; if ($s) { $tx = "목록 시각 '" + $s.Text + "'" }
-                    Say ("     - {0}  ({1}, 마지막 수집 {2})" -f $room, $tx, ([datetime]$script:Memo[$room].last).ToString("MM-dd HH:mm"))
+                    Say ("     - {0}  ({1})" -f $room, $tx)
                 }
-                $quiet = @($cand | Where-Object { $newRooms -notcontains $_ })
-                Say ("   새 메시지 없음으로 본 방 {0}개" -f $quiet.Count)
+                $quiet = @($cand | Where-Object { ($newRooms -notcontains $_) -and -not $unsure.ContainsKey($_) })
+                Say ("   최근 {1}일 안에 메시지가 없어 열지 않을 방 {0}개" -f $quiet.Count, $Days)
                 foreach ($room in $quiet) {
-                    $s = $scan.Seen[$room]; $tx = "목록 위쪽에 없음"; if ($s) { $tx = "목록 시각 '" + $s.Text + "'" }
+                    $s = $scan.Seen[$room]; $tx = "최근 목록에 없음"; if ($s) { $tx = "목록 시각 '" + $s.Text + "'" }
                     Say ("     - {0}  ({1})" -f $room, $tx)
                 }
             }
-            Say ("   처음이거나 {0}일 넘게 안 받아 무조건 받을 방 {1}개: {2}" -f $SweepDays, $due.Count, ($due -join ", "))
+            Say ("   확인 불가라 열지 않을 방 {0}개" -f $unsure.Count)
+            foreach ($room in $unsure.Keys) { Say ("     - {0}  ({1})" -f $room, $unsure[$room]) }
             Say ""
             Say "[2] 검색 시험 (방을 열지 않음): test-rooms.txt 의 방"
             if ($missing.Count -gt 0) { Say ("   등록 목록에 없어 건너뜀: " + ($missing -join ", ")) }
@@ -896,9 +888,10 @@ try {
             Write-Host ""; Write-Host "끝났습니다. 같은 폴더의 check-result.txt 에 위 내용이 저장되었습니다."
             exit 0
         }
-        $targets = @($rooms | Where-Object { ($due -contains $_) -or ($newRooms -contains $_) })
-        $skipCount = $rooms.Count - $targets.Count
-        Log "판정" "-" ("받을 방 {0}개 (새 메시지 {1}, 처음·정기 {2}), 새 메시지 없어 열지 않는 방 {3}개" -f $targets.Count, $newRooms.Count, $due.Count, $skipCount)
+        $targets = @($rooms | Where-Object { $newRooms -contains $_ })
+        $skipCount = $rooms.Count - $targets.Count - $unsure.Count
+        foreach ($room in $unsure.Keys) { Log "확인불가" $room ($unsure[$room] + " - 열지 않음") }
+        Log "판정" "-" ("최근 {3}일 안에 메시지가 있어 열 방 {0}개, 없어서 열지 않는 방 {1}개, 확인 불가 {2}개" -f $targets.Count, $skipCount, $unsure.Count, $Days)
     }
 
     $done = 0
@@ -920,5 +913,5 @@ try {
     $clip = $null
 }
 $sec = [int]((Get-Date) - $runStart).TotalSeconds
-Log "완료" "-" ("성공 {0}, 실패 {1}, 새 메시지 없어 열지 않음 {2}, 걸린 시간 {3}분 {4}초" -f $okCount, $failCount, $skipCount, [int][math]::Floor($sec / 60), ($sec % 60))
+Log "완료" "-" ("성공 {0}, 실패 {1}, 최근 메시지 없어 열지 않음 {2}, 확인 불가로 열지 않음 {5}, 걸린 시간 {3}분 {4}초" -f $okCount, $failCount, $skipCount, [int][math]::Floor($sec / 60), ($sec % 60), $unsure.Count)
 if ($Loud) { Write-Host ""; Write-Host "끝났습니다. 위 결과를 확인하세요." }
